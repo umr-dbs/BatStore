@@ -144,6 +144,7 @@ impl<Key: Ord + Copy + Hash + Display + 'static, Payload: Clone + WalPayload + '
     }
 
     pub fn log_commit(&self, stamp: TxStamp, ts_commit: Version) {
+        self.writer.submit_commit(stamp);
         let mut batch = self.batch_slot(stamp.worker_id()).lock();
         batch.push_commit(stamp, ts_commit);
         if batch.len() >= self.batch_size {
@@ -177,6 +178,7 @@ impl<Key: Ord + Copy + Hash + Display + 'static, Payload: Clone + WalPayload + '
     }
 
     pub fn log_commit_for_table(&self, stamp: TxStamp, ts_commit: Version) {
+        self.writer.submit_commit(stamp);
         let mut batch = self.batch_slot(stamp.worker_id()).lock();
         batch.push_commit_for_table(stamp, ts_commit);
         if batch.len() >= self.batch_size {

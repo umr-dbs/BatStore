@@ -424,6 +424,19 @@ impl<const N: usize, Key: Hash + Ord + Copy + Default, Payload: Clone + Default>
             .rfind(|(i, k)| **k == key && (!skip_invalid || self.bit_is_valid(*i)))
             .map(|(i, _)| i)
     }
+    /// The creators of the valid versions of `key` that follow position
+    /// `index`, oldest first.
+    #[inline]
+    pub(crate) fn newer_valid_creators(
+        &self,
+        key: Key,
+        index: usize,
+    ) -> impl Iterator<Item = TxStamp> + '_ {
+        let keys = self.keys();
+        (index + 1..keys.len())
+            .filter(move |&i| keys[i] == key && self.bit_is_valid(i))
+            .map(move |i| self.version_at(i).insertion_stamp())
+    }
     pub fn active_dead_invalid(&self) -> (PageLenPrimitive, Active, Dead) {
         self.data().iter().fold((0, 0, 0), |(a, d, i), r| {
             if !r.version.is_deleted() && !r.version.insertion_stamp().is_invalid() {
@@ -585,7 +598,10 @@ impl<const N: usize, Key: Hash + Ord + Copy + Default, Payload: Clone + Default>
         if self.version_at(i).insertion_stamp() == my_stamp {
             self.apply_invalidate(key);
             AbortOutcome::Invalidated
-        } else if self.apply_undelete(key) {
+        } else if self.undelete_matching_deletion_stamp(key, my_stamp, None) {
+            // Only a deletion of this transaction. The newest valid version
+            // can carry the stamp of another one: a committed delete that
+            // this transaction inserted over.
             AbortOutcome::Undeleted
         } else {
             AbortOutcome::NotFound
@@ -643,18 +659,6 @@ impl<const N: usize, Key: Hash + Ord + Copy + Default, Payload: Clone + Default>
             self.commit_delta(-1, 1)
         }
         self.undelete_matching_deletion_stamp(key, stamp, Some(i));
-    }
-    pub(crate) fn apply_undelete(&mut self, key: Key) -> bool {
-        let Some(i) = self.latest_position(key, true) else {
-            return false;
-        };
-        if self.version_at(i).is_deleted() {
-            self.version_mut_at(i).undelete();
-            self.commit_delta(1, -1);
-            true
-        } else {
-            false
-        }
     }
 }
 

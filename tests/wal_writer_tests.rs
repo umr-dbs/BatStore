@@ -2,6 +2,7 @@ use std::fs;
 use std::time::Duration;
 
 use crate::bat_crud_model::crud_operation::CRUDOperation;
+use crate::bat_record_model::tx_stamp::TxStamp;
 use crate::bat_sync::clock::GlobalClock;
 use crate::bat_wal::record::{self, WalEntry, WalRecord};
 use crate::bat_wal::writer::WalWriter;
@@ -86,5 +87,39 @@ fn group_commit_table_tagged_flushes_and_round_trips() {
         other => panic!("expected (22, Write) second, got {:?}", other.0),
     }
 
+    let _ = fs::remove_file(&path);
+}
+
+/// Workers 0 and 4 share a shard. The transaction of worker 4 starts first
+/// and commits last, so its marker follows one with a larger start.
+#[test]
+fn hardened_version_waits_for_a_marker_with_an_earlier_start() {
+    let path = std::env::temp_dir().join(format!(
+        "batstore_wal_hardened_order_test_{}.log",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+
+    let writer: WalWriter<u64, u64> = WalWriter::open(&path, Duration::from_millis(5)).unwrap();
+    let clock = GlobalClock::new();
+    let early = TxStamp::new(4, clock.next_timestamp());
+    let late = TxStamp::new(0, clock.next_timestamp());
+
+    let durable = writer.log_commit_for_table_with_ticket(late, clock.next_timestamp());
+    writer.wait_flushed(durable);
+    assert!(writer.hardened_version() >= late.ts_start());
+
+    let ticket = writer.log_commit_for_table_with_ticket(early, clock.next_timestamp());
+    let hardened = writer.hardened_version();
+    if ticket.try_recv().is_err() {
+        assert!(
+            hardened < early.ts_start(),
+            "the marker of {early} is not durable, but hardened_version is {hardened}"
+        );
+        writer.wait_flushed(ticket);
+    }
+    assert!(writer.hardened_version() >= early.ts_start());
+
+    drop(writer);
     let _ = fs::remove_file(&path);
 }

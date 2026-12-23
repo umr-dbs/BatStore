@@ -5,6 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::bat_crud_model::crud_operation::CRUDOperation;
+use crate::bat_record_model::tx_stamp::TxStamp;
 use crate::bat_sync::clock::GlobalClock;
 use crate::bat_wal::lockfree_writer::{LocalBatch, LockFreeWalWriter};
 use crate::bat_wal::record::{self, WalEntry};
@@ -243,6 +244,42 @@ fn hardened_version_starts_unset_and_only_advances_on_commit() {
     }
 
     assert_eq!(writer.hardened_version(), stamp.ts_start());
+
+    drop(writer);
+    let _ = fs::remove_file(&path);
+}
+
+/// The transaction of worker 1 starts first and commits last.
+#[test]
+fn hardened_version_waits_for_a_marker_with_an_earlier_start() {
+    let path = std::env::temp_dir().join(format!(
+        "batstore_wal_lockfree_hardened_order_{}.log",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+
+    const INTERVAL: Duration = Duration::from_millis(100);
+    let writer: LockFreeWalWriter<u64, u64> = LockFreeWalWriter::open(&path, INTERVAL).unwrap();
+    let clock = GlobalClock::new();
+    let early = TxStamp::new(1, clock.next_timestamp());
+    let late = TxStamp::new(0, clock.next_timestamp());
+
+    writer.log_commit(late, clock.next_timestamp());
+    while writer.hardened_version() < late.ts_start() {
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    // The next fsync is one interval away.
+    let after_sync = std::time::Instant::now();
+    writer.log_commit(early, clock.next_timestamp());
+    let hardened = writer.hardened_version();
+    assert!(
+        hardened < early.ts_start() || after_sync.elapsed() > INTERVAL / 2,
+        "the marker of {early} is not durable, but hardened_version is {hardened}"
+    );
+    while writer.hardened_version() < early.ts_start() {
+        thread::sleep(Duration::from_millis(1));
+    }
 
     drop(writer);
     let _ = fs::remove_file(&path);

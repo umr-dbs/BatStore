@@ -1,7 +1,8 @@
 use crate::bat_crud_model::crud_operation::CRUDOperation;
 use crate::bat_record_model::tx_stamp::{TxStamp, WorkerId};
-use crate::bat_record_model::version_info::{AtomicVersion, Version};
+use crate::bat_record_model::version_info::Version;
 use crate::bat_sync::clock::GlobalClock;
+use crate::bat_wal::commit_marks::CommitMarks;
 use crate::bat_wal::record::{self, WalEntry, WalRecord};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use std::cmp::Ord;
@@ -12,7 +13,6 @@ use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::Ordering::Relaxed;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use triomphe::Arc;
@@ -31,14 +31,11 @@ const NUM_SHARDS: usize = 4;
 
 struct LogMessage {
     bytes: Vec<u8>,
-    /// This record's `ts_start` — folded into `WalWriter::hardened` once the
-    /// batch it's part of has actually fsynced (see `flush_loop`), so the
-    /// hardened watermark advances per *batch*, not per operation. Only
-    /// consulted when `is_commit` is also true — see that field's doc.
-    ts_start: Version,
-    /// Whether this message is a `WalEntry::Commit` marker rather than a
-    /// plain `Write`. `hardened` must only ever advance based on `Commit`
-    /// messages: a `Write` alone is never independently meaningful —
+    /// The transaction's stamp if this message is a `WalEntry::Commit` marker,
+    /// `None` for a plain `Write`. The marker is confirmed in
+    /// `WalWriter::marks` once the batch it's part of has actually fsynced
+    /// (see `flush_loop`). `hardened_version` must only ever advance based on
+    /// `Commit` messages: a `Write` alone is never independently meaningful —
     /// `bat_wal::recovery::replay` only applies a write once it finds this
     /// same-`ts_start` marker (see `MVBTSt::wal_log_commit`'s doc) — so a
     /// caller polling `hardened_version()` needs the *marker*, not just the
@@ -51,10 +48,10 @@ struct LogMessage {
     /// enqueueing thread gets preempted before enqueueing the commit, and
     /// `flush_loop` drains and flushes just the writes in the meantime).
     /// Since every message for one transaction shares the same `ts_start`,
-    /// letting a `Write`-only batch advance `hardened` to that `ts_start`
-    /// would let `wait_wal_hardened` return before the commit marker —
-    /// the actual, replay-relevant durability point — is on disk.
-    is_commit: bool,
+    /// letting a `Write`-only batch advance `hardened_version` to that
+    /// `ts_start` would let `wait_wal_hardened` return before the commit
+    /// marker — the actual, replay-relevant durability point — is on disk.
+    commit: Option<TxStamp>,
     /// Fired once `bytes` has been durably fsynced. `None` for the (checked:
     /// every production call site) common case where the caller never asked
     /// for a ticket in the first place — see `WalWriter::enqueue`'s
@@ -71,22 +68,6 @@ struct LogMessage {
 struct WalShard {
     sender: Option<Sender<LogMessage>>,
     thread: Option<JoinHandle<()>>,
-    /// This shard's own three-state watermark (see `WalWriter::hardened_version`'s
-    /// doc for the three states and why per-shard state alone isn't enough
-    /// to answer a cross-shard query — `submitted` below is also needed).
-    /// Written by this shard's own flush thread, plus the `Version::MAX` ->
-    /// `0` downgrade `enqueue` does on this specific shard the moment it
-    /// gets its first message.
-    confirmed: Arc<AtomicVersion>,
-    /// Highest *Commit* `ts_start` ever handed to *this* shard's channel —
-    /// updated by `enqueue`, synchronously and strictly before the
-    /// corresponding message is actually sent, so it always already
-    /// reflects everything that could possibly still be in flight for this
-    /// shard by the time any concurrent reader observes it. Never touched
-    /// by the flush thread; not shared across threads, so no `Arc` needed.
-    /// See `WalWriter::hardened_version`'s doc for why this is paired with
-    /// `confirmed` rather than comparing `confirmed` alone across shards.
-    submitted: AtomicVersion,
 }
 
 /// Lock-free-on-the-hot-path WAL writer: minting a version
@@ -101,10 +82,7 @@ struct WalShard {
 /// defeat the point — sharding spreads that contention across `NUM_SHARDS`
 /// independent queues instead. All shards still share one physical file
 /// (via `Arc<Mutex<File>>`), so the WAL's on-disk format and recovery are
-/// completely unaffected by sharding; `hardened_version` aggregates every
-/// shard's own watermark (see that method's doc for why the aggregate is a
-/// minimum, not a value every shard publishes into together). The
-/// trade-off: two commits can land in the
+/// completely unaffected by sharding. The trade-off: two commits can land in the
 /// log in either order regardless of which version is numerically smaller
 /// (whichever thread's send/channel-drain happens to go first wins), so file
 /// byte order no longer implies version order. `replay` (see
@@ -112,6 +90,8 @@ struct WalShard {
 /// before applying them.
 pub struct WalWriter<Key, Payload> {
     shards: Vec<WalShard>,
+    /// Which commit markers are durable, for all shards.
+    marks: Arc<CommitMarks>,
     _marker: PhantomData<fn(Key, Payload)>,
 }
 
@@ -119,29 +99,25 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone> WalWriter<Key, Payload> {
     pub fn open(path: &Path, flush_interval: Duration) -> io::Result<Self> {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         let file = Arc::new(Mutex::new(file));
+        let marks = Arc::new(CommitMarks::new());
 
         let shards = (0..NUM_SHARDS)
             .map(|_| {
                 let (sender, receiver) = unbounded::<LogMessage>();
                 let file = file.clone();
-                let confirmed = Arc::new(AtomicVersion::new(Version::MAX));
-                let thread = {
-                    let confirmed = confirmed.clone();
-                    thread::spawn(move || {
-                        Self::flush_loop(file, receiver, flush_interval, confirmed)
-                    })
-                };
+                let marks = marks.clone();
+                let thread =
+                    thread::spawn(move || Self::flush_loop(file, receiver, flush_interval, marks));
                 WalShard {
                     sender: Some(sender),
                     thread: Some(thread),
-                    confirmed,
-                    submitted: AtomicVersion::new(0),
                 }
             })
             .collect();
 
         Ok(Self {
             shards,
+            marks,
             _marker: PhantomData,
         })
     }
@@ -150,7 +126,7 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone> WalWriter<Key, Payload> {
         file: Arc<Mutex<File>>,
         receiver: Receiver<LogMessage>,
         flush_interval: Duration,
-        confirmed: Arc<AtomicVersion>,
+        marks: Arc<CommitMarks>,
     ) {
         loop {
             let first = match receiver.recv_timeout(flush_interval) {
@@ -177,13 +153,9 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone> WalWriter<Key, Payload> {
             }
             drop(file);
 
-            if let Some(max_ts) = batch
-                .iter()
-                .filter(|msg| msg.is_commit)
-                .map(|msg| msg.ts_start)
-                .max()
-            {
-                confirmed.fetch_max(max_ts, Relaxed);
+            // Newest first, so that only one marker per worker writes.
+            for marker in batch.iter().rev().filter_map(|msg| msg.commit) {
+                marks.confirm(marker);
             }
 
             for msg in batch {
@@ -198,20 +170,11 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone> WalWriter<Key, Payload> {
         let _ = ticket.recv();
     }
 
+    /// Every commit marker handed to this writer so far whose transaction
+    /// started at or before this version is durable. `Version::MAX` if no
+    /// marker is waiting for its fsync.
     pub fn hardened_version(&self) -> Version {
-        let mut min = Version::MAX;
-        for shard in &self.shards {
-            let confirmed = shard.confirmed.load(Relaxed);
-            if confirmed == Version::MAX {
-                continue; // never used - no constraint
-            }
-            let submitted = shard.submitted.load(Relaxed);
-            if confirmed < submitted {
-                min = min.min(confirmed);
-            }
-            // else: this shard is fully drained - no constraint either.
-        }
-        min
+        self.marks.durable().0.unwrap_or(Version::MAX)
     }
 }
 
@@ -282,13 +245,7 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone + record::WalPayload>
         let mut framed = Vec::with_capacity(record::entry_size_hint(&entry));
         record::encode_entry_framed(&entry, &mut framed);
 
-        self.enqueue(
-            stamp.worker_id(),
-            stamp.ts_start(),
-            false,
-            framed,
-            want_ticket,
-        )
+        self.enqueue(stamp, false, framed, want_ticket)
     }
 
     pub fn log_commit(&self, stamp: TxStamp, ts_commit: Version) {
@@ -305,13 +262,7 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone + record::WalPayload>
         let mut framed = Vec::with_capacity(record::entry_size_hint::<Key, Payload>(&entry));
         record::encode_entry_framed::<Key, Payload>(&entry, &mut framed);
 
-        self.enqueue(
-            stamp.worker_id(),
-            stamp.ts_start(),
-            true,
-            framed,
-            want_ticket,
-        )
+        self.enqueue(stamp, true, framed, want_ticket)
     }
 
     pub fn start_commit_logged_for_table(
@@ -368,13 +319,7 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone + record::WalPayload>
         let mut framed = Vec::with_capacity(record::entry_size_hint(&entry) + 4);
         record::encode_entry_for_table_framed(table_id, &entry, &mut framed);
 
-        self.enqueue(
-            stamp.worker_id(),
-            stamp.ts_start(),
-            false,
-            framed,
-            want_ticket,
-        )
+        self.enqueue(stamp, false, framed, want_ticket)
     }
 
     pub fn log_commit_for_table(&self, stamp: TxStamp, ts_commit: Version) {
@@ -407,31 +352,20 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone + record::WalPayload>
             &mut framed,
         );
 
-        self.enqueue(
-            stamp.worker_id(),
-            stamp.ts_start(),
-            true,
-            framed,
-            want_ticket,
-        )
+        self.enqueue(stamp, true, framed, want_ticket)
     }
 
     fn enqueue(
         &self,
-        worker_id: WorkerId,
-        ts_start: Version,
+        stamp: TxStamp,
         is_commit: bool,
         framed: Vec<u8>,
         want_ticket: bool,
     ) -> Option<Receiver<()>> {
-        let shard = &self.shards[worker_id as usize % self.shards.len()];
-
-        let _ = shard
-            .confirmed
-            .compare_exchange(Version::MAX, 0, Relaxed, Relaxed);
+        let shard = &self.shards[stamp.worker_id() as usize % self.shards.len()];
 
         if is_commit {
-            shard.submitted.fetch_max(ts_start, Relaxed);
+            self.marks.submit(stamp);
         }
 
         let (ack, ack_rx) = if want_ticket {
@@ -443,8 +377,7 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone + record::WalPayload>
 
         let _ = shard.sender.as_ref().unwrap().send(LogMessage {
             bytes: framed,
-            ts_start,
-            is_commit,
+            commit: is_commit.then_some(stamp),
             ack,
         });
         ack_rx

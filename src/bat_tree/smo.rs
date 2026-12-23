@@ -4,6 +4,7 @@ use crate::bat_page_model::leaf_page::LeafRecordRef;
 use crate::bat_page_model::node::PageType;
 use crate::bat_page_model::{BlockRef, Height};
 use crate::bat_query::interval::Interval;
+use crate::bat_record_model::version_info::Version;
 use crate::bat_root::index_root::RootIndexGuard;
 use crate::bat_root::root::Root;
 use crate::bat_sync::retention::RetentionHorizon;
@@ -113,8 +114,7 @@ impl<
         let leaf = self.as_leaf_page_ref();
         self.as_records().iter().enumerate().any(|(i, r)| {
             let version = r.version();
-            !version.is_live()
-                && horizon.keeps(version, || leaf.latest_position(r.key(), true) == Some(i))
+            !version.is_live() && horizon.keeps(version, || leaf.newer_valid_creators(r.key(), i))
         })
     }
 
@@ -339,7 +339,7 @@ impl<
 
         #[cfg(feature = "tpcc-tree-stats")]
         let completed_kind;
-        let version = match self.split(simba_cell.deref(), &fence) {
+        match self.split(simba_cell.deref(), &fence) {
             BlockSplit::ByKey(left_fence, left, right_fence, right) => {
                 #[cfg(feature = "tpcc-tree-stats")]
                 {
@@ -368,7 +368,6 @@ impl<
                         current_len + 1
                     );
                 }
-                version
             }
             BlockSplit::ByVersion(fresh) => {
                 #[cfg(feature = "tpcc-tree-stats")]
@@ -393,15 +392,28 @@ impl<
                         fence.upper
                     );
                 }
-                version
             }
-        };
+        }
 
         self.block_manager
-            .register_dead(self.worker_id(), version, simba_cell);
+            .register_dead(self.worker_id(), self.draw_death_version(), simba_cell);
         #[cfg(feature = "tpcc-tree-stats")]
         self.smo_stats.record(completed_kind);
         Ok(mufasa)
+    }
+
+    /// The death version of the pages that a structure modification has just
+    /// replaced. Call it only after the new pages are published (`commit_delta`
+    /// of the parent, `append_root`).
+    ///
+    /// A page may be reused once its death version is below every active
+    /// snapshot. The version of the modification itself is too small for this:
+    /// it is drawn before the publication, so a reader can draw a larger
+    /// snapshot and still reach the old page. A reader that draws its snapshot
+    /// after this draw sees the new pages.
+    #[inline]
+    fn draw_death_version(&self) -> Version {
+        self.start_tx_commit()
     }
 
     pub(crate) fn on_underflow_node<'a>(
@@ -487,9 +499,10 @@ impl<
                     );
                 }
 
+                let death = self.draw_death_version();
                 self.block_manager.register_dead_col(
                     self.worker_id(),
-                    [(version, simba_cell), (version, candidate_cell)],
+                    [(death, simba_cell), (death, candidate_cell)],
                 )
             }
             MergeResult::KeySplit(
@@ -552,9 +565,10 @@ impl<
                 }
 
                 // See the `Merged` arm's matching comment.
+                let death = self.draw_death_version();
                 self.block_manager.register_dead_col(
                     self.worker_id(),
-                    [(version, simba_cell), (version, candidate_cell)],
+                    [(death, simba_cell), (death, candidate_cell)],
                 )
             }
             _ => {
@@ -593,7 +607,7 @@ impl<
         let leaf = block.as_leaf_page_ref();
         for (i, record) in block.as_records().iter().enumerate() {
             if horizon.keeps(record.version(), || {
-                leaf.latest_position(record.key(), true) == Some(i)
+                leaf.newer_valid_creators(record.key(), i)
             }) {
                 history.push(record);
             }
@@ -1317,8 +1331,11 @@ impl<
                 self.root
                     .append_root(Root::new(new_root_block, version, height + 1));
 
-                self.block_manager
-                    .register_dead(self.worker_id(), version, root_cell);
+                self.block_manager.register_dead(
+                    self.worker_id(),
+                    self.draw_death_version(),
+                    root_cell,
+                );
 
                 #[cfg(feature = "tpcc-tree-stats")]
                 if !_is_root_merge {
@@ -1336,8 +1353,11 @@ impl<
                 self.root
                     .append_root(Root::new(new_root_block, version, height));
 
-                self.block_manager
-                    .register_dead(self.worker_id(), version, root_cell);
+                self.block_manager.register_dead(
+                    self.worker_id(),
+                    self.draw_death_version(),
+                    root_cell,
+                );
 
                 #[cfg(feature = "tpcc-tree-stats")]
                 if !_is_root_merge {

@@ -81,12 +81,12 @@ impl<
 > MVBTSt<FAN_OUT, NUM_RECORDS, Key, Payload>
 {
     pub fn compact_idle_pass(&self, dead_ratio_threshold: f64) -> usize {
-        let version = self.current_version();
-        let worker_id = self.worker_id();
         let full_range = Interval::new(self.cold.min_key, self.cold.max_key);
 
         let mut candidates: Vec<Key> = Vec::new();
-        RangeQueryIter::new(self, version, full_range, true, worker_id).for_each_leaf_ratio(
+        // `new_snapshot` protects the interval between the clock draw and the
+        // registration, in which a page could otherwise be reused.
+        RangeQueryIter::new_snapshot(self, full_range).for_each_leaf_ratio(
             |fence, active, dead| {
                 let total = active as u64 + dead as u64;
                 if total > 0 && dead as f64 / total as f64 >= dead_ratio_threshold {

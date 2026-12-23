@@ -9,7 +9,9 @@
 //!   see the deletion. A writer reaches a key only on the newest route, so
 //!   this version is the only trace of the delete that such a transaction can
 //!   meet. If the transaction inserts the key, first-writer-wins requires it
-//!   to meet the deletion stamp and abort.
+//!   to meet the deletion stamp and abort. An insert of the key that has not
+//!   committed does not replace this version: if it is rolled back, the
+//!   deletion stamp is again the only trace.
 //!
 //! Every other deleted version is dropped once its deleter has committed. A
 //! version ended by an update needs no such protection: the new version
@@ -61,13 +63,13 @@ impl<'a> RetentionHorizon<'a> {
 
     /// Whether a version must be copied into the new leaves. A version
     /// created by a rolled-back transaction is never copied, deleted or not.
-    /// `is_newest_valid_of_key` tells whether no newer valid version of the
-    /// same key follows it in its leaf; it is evaluated only when needed.
+    /// `newer_valid_creators` yields the creators of the valid versions of the
+    /// same key that follow it in its leaf; it is evaluated only when needed.
     #[inline]
-    pub(crate) fn keeps(
+    pub(crate) fn keeps<I: Iterator<Item = TxStamp>>(
         &mut self,
         version: &VersionInfo,
-        is_newest_valid_of_key: impl FnOnce() -> bool,
+        newer_valid_creators: impl FnOnce() -> I,
     ) -> bool {
         if version.insertion_stamp().is_invalid() {
             // Created by a rolled-back transaction; nobody can see it.
@@ -80,8 +82,10 @@ impl<'a> RetentionHorizon<'a> {
             // The deleter may still abort, and its rollback needs the version.
             return true;
         }
-        if !is_newest_valid_of_key() {
-            // Ended by an update; the newer version carries the conflict.
+        // A newer version that cannot be rolled back carries the conflict.
+        // After an update, the first one was created by the deleter itself.
+        if newer_valid_creators().any(|creator| creator == deletion || self.has_committed(creator))
+        {
             return false;
         }
         self.deletion_invisible_at_oldest(deletion)

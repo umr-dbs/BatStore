@@ -216,6 +216,12 @@ pub(crate) fn update_on_tree_at<
                 read_ts,
                 leaf_page.version_at(position).insertion_stamp(),
             ) {
+                // Test before logging: recovery replays every logged write of
+                // a committed transaction, also one that changed no row here.
+                if leaf_page.version_at(position).is_deleted() {
+                    return (CRUDOperationResult::ZeroAffected(KeyAlreadyDeleted), false);
+                }
+
                 let stamp = TxStamp::new(worker_id, ts_start);
 
                 tree.wal_log_write(stamp, |_| CRUDOperation::Update(key, payload.clone()));
@@ -285,9 +291,10 @@ pub(crate) fn delete_on_tree_at<
                 leaf_page.version_at(position).insertion_stamp(),
             ) {
                 let stamp = TxStamp::new(worker_id, ts_start);
-                tree.wal_log_write(stamp, |_| CRUDOperation::Delete(key));
 
                 if leaf_page.version_mut_at(position).delete(stamp) {
+                    // Logged only now: see `update_on_tree_at`.
+                    tree.wal_log_write(stamp, |_| CRUDOperation::Delete(key));
                     leaf_page.commit_delta(-1, 1);
                     (CRUDOperationResult::Deleted(stamp.ts_start()), true)
                 } else {

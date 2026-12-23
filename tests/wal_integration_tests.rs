@@ -456,3 +456,31 @@ fn concurrent_writers_lockfree_batched_crash_recovery_round_trip() {
     drop(recovered);
     let _ = fs::remove_file(&path);
 }
+
+/// Right after the insert, its records are still in the worker's local batch.
+#[test]
+fn wait_wal_hardened_covers_a_marker_in_a_local_batch() {
+    let path = temp_log_path("lockfree_local_batch");
+    let _ = fs::remove_file(&path);
+
+    let tree = TestTree::make_standard(RootIndexType::default())
+        .with_wal_lockfree(&path, Duration::from_millis(20), 64)
+        .unwrap();
+    let CRUDOperationResult::Inserted(ts_start) = tree.dispatch_crud(CRUDOperation::Insert(1, 10))
+    else {
+        panic!("expected Inserted");
+    };
+    tree.wait_wal_hardened(ts_start);
+
+    let bytes = fs::read(&path).unwrap();
+    let mut offset = 0;
+    let mut count = 0;
+    while let Some((_, consumed)) = record::read_frame(&bytes[offset..]) {
+        count += 1;
+        offset += consumed;
+    }
+    assert_eq!(count, 2, "the write and its commit marker must be on disk");
+
+    drop(tree);
+    let _ = fs::remove_file(&path);
+}

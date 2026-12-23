@@ -389,3 +389,58 @@ fn standalone_tree_accepts_a_fixed_shard_layout() {
     );
     assert_eq!(tree.gc_shard_count(), 3);
 }
+
+/// The newest version among the nodes on the current path to `key`.
+fn newest_version_on_path(tree: &MVBTSt<8, 8, u64, u64>, key: u64) -> u64 {
+    let root = tree.root.current_root();
+    let mut newest = root.version();
+    let mut block = root.block();
+    while let Ok(page) = block.unsafe_borrow().try_as_internal_page_ref() {
+        let slot = (0..page.sum_len())
+            .rfind(|&slot| page.is_slot_live(slot) && page.get_key(slot).contains(key))
+            .expect("the live slots cover every key");
+        newest = newest.max(page.get_version(slot));
+        block = page.get_pointer(slot);
+    }
+    newest
+}
+
+/// A reader that draws its snapshot just before a structure modification
+/// publishes its new nodes can still reach the old ones, and its snapshot can
+/// be larger than their version. The death version must be larger still.
+#[test]
+fn a_replaced_page_dies_after_its_successors_are_published() {
+    let tree = MVBTSt::<8, 8, u64, u64>::make_standard(RootIndexType::default());
+    tree.configure_gc(PageReclaimMode::ReuseNoSteal, false);
+
+    // Splits while the tree grows, merges and root changes while it shrinks.
+    let grow = (0..400).map(|key| (key, CRUDOperation::Insert(key, key)));
+    let shrink = (0..390).map(|key| (key, CRUDOperation::Delete(key)));
+    let mut replaced = 0;
+    for (key, operation) in grow.chain(shrink) {
+        assert!(matches!(
+            tree.dispatch_crud(operation),
+            CRUDOperationResult::Inserted(_) | CRUDOperationResult::Deleted(_)
+        ));
+        let mut death = None;
+        // Takes every page that this operation has retired.
+        tree.block_manager.tracker().dead_blocks.reclaim_batch(
+            tree.worker_id(),
+            usize::from(u8::MAX),
+            false,
+            |(version, _)| {
+                death = death.max(Some(version));
+                true
+            },
+        );
+        if let Some(death) = death {
+            replaced += 1;
+            let published = newest_version_on_path(&tree, key);
+            assert!(
+                death > published,
+                "a page replaced by nodes of version {published} died at {death}"
+            );
+        }
+    }
+    assert!(replaced > 100, "only {replaced} structure modifications");
+}

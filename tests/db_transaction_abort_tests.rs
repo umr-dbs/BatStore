@@ -509,3 +509,130 @@ fn explicit_abort_releases_the_snapshot_for_gc() {
         "abort() must release the snapshot, same as commit() does"
     );
 }
+
+/// Below T's insert lies the version that U has deleted. T's rollback may
+/// clear only its own deletion stamps, not the one of U, which has committed.
+#[test]
+fn abort_of_insert_and_delete_keeps_an_earlier_committed_delete() {
+    let db = new_db();
+    let t = db.create_table("t").table_id().unwrap();
+
+    let mut setup = DbTransaction::begin(&db);
+    assert!(matches!(
+        setup.insert(t, 1, 10),
+        CRUDOperationResult::Inserted(_)
+    ));
+    setup.commit();
+    let mut u = DbTransaction::begin(&db);
+    assert!(matches!(u.delete(t, 1), CRUDOperationResult::Deleted(_)));
+    u.commit();
+
+    let mut tx = DbTransaction::begin(&db);
+    assert!(matches!(
+        tx.insert(t, 1, 20),
+        CRUDOperationResult::Inserted(_)
+    ));
+    assert!(matches!(tx.delete(t, 1), CRUDOperationResult::Deleted(_)));
+    assert!(tx.abort());
+
+    let mut check = DbTransaction::begin(&db);
+    assert!(
+        matches!(check.point(t, 1), CRUDOperationResult::MatchedRecords(r) if r.is_empty()),
+        "the committed delete of key 1 must survive the abort"
+    );
+    check.commit();
+}
+
+/// One thread deletes key 1, inserts it again, and aborts, over and over. As
+/// soon as a rollback has restored the key, another writer may delete it. No
+/// later step of the rollback may undo this committed delete.
+#[test]
+fn rollback_does_not_undo_a_delete_that_commits_meanwhile() {
+    let db = new_db();
+    let tree = db.create_table("t");
+    let t = tree.table_id().unwrap();
+    assert!(matches!(
+        tree.dispatch_crud(CRUDOperation::Insert(1, 10)),
+        CRUDOperationResult::Inserted(_)
+    ));
+
+    std::thread::scope(|scope| {
+        let aborter = scope.spawn(|| {
+            for _ in 0..50_000 {
+                let mut tx = DbTransaction::begin(&db);
+                let _ = tx.delete(t, 1);
+                let _ = tx.insert(t, 1, 20);
+                tx.abort();
+            }
+        });
+        while !aborter.is_finished() {
+            if !matches!(
+                tree.dispatch_crud(CRUDOperation::Delete(1)),
+                CRUDOperationResult::Deleted(_)
+            ) {
+                continue;
+            }
+            // Only this thread commits an insert of key 1.
+            loop {
+                match tree.dispatch_crud(CRUDOperation::Insert(1, 10)) {
+                    CRUDOperationResult::Inserted(_) => break,
+                    CRUDOperationResult::Conflict => std::hint::spin_loop(),
+                    other => panic!("key 1 is deleted, but an insert returned {other}"),
+                }
+            }
+        }
+    });
+
+    let mut check = DbTransaction::begin(&db);
+    assert!(
+        matches!(check.point(t, 1), CRUDOperationResult::MatchedRecords(r) if r.len() == 1 && r[0].payload == 10)
+    );
+    check.commit();
+}
+
+/// S still sees key 1, which U has deleted. T inserts the key again, and the
+/// leaf is split while T runs. The split must keep the version with U's
+/// deletion stamp: after T's rollback, only this stamp makes S abort.
+#[test]
+fn split_under_an_uncommitted_insert_keeps_a_delete_that_an_older_transaction_misses() {
+    let db = new_db();
+    let tree = db.create_table("t");
+    let t = tree.table_id().unwrap();
+    assert!(matches!(
+        tree.dispatch_crud(CRUDOperation::Insert(1, 10)),
+        CRUDOperationResult::Inserted(_)
+    ));
+
+    let mut s = DbTransaction::begin(&db);
+    std::thread::scope(|scope| {
+        let others = scope.spawn(|| {
+            let mut u = DbTransaction::begin(&db);
+            assert!(matches!(u.delete(t, 1), CRUDOperationResult::Deleted(_)));
+            u.commit();
+
+            let mut tx = DbTransaction::begin(&db);
+            assert!(matches!(
+                tx.insert(t, 1, 20),
+                CRUDOperationResult::Inserted(_)
+            ));
+            // A third worker inserts more keys than one leaf can hold.
+            let filler = scope.spawn(|| {
+                for key in 2..=2 * FAN as u64 {
+                    assert!(matches!(
+                        tree.dispatch_crud(CRUDOperation::Insert(key, key)),
+                        CRUDOperationResult::Inserted(_)
+                    ));
+                }
+            });
+            filler.join().unwrap();
+            assert!(tx.abort());
+        });
+        others.join().unwrap();
+    });
+
+    assert!(
+        matches!(s.insert(t, 1, 30), CRUDOperationResult::Conflict),
+        "S must meet the committed delete that it cannot see"
+    );
+    assert!(s.abort());
+}

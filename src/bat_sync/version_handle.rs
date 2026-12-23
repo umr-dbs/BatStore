@@ -1,5 +1,4 @@
 use crate::bat_crud_model::crud_operation::CRUDOperation;
-use crate::bat_page_model::leaf_page::AbortOutcome;
 use crate::bat_query::SnapShot;
 use crate::bat_record_model::tx_stamp::{TxStamp, WorkerId};
 use crate::bat_record_model::version_info::Version;
@@ -193,28 +192,20 @@ impl<
         // stamps as those of an ended one (`visibility::is_visible`), also
         // in older leaves that this rollback does not reach.
         self.ctx.note_abort(stamp);
-        let mut remaining = count;
-        while remaining != 0 {
-            let leaf_guard = self.traversal_write_olc_registered(key);
-            let leaf_deref_mut = leaf_guard.deref_mut();
-            let leaf_page = leaf_deref_mut.as_leaf_page();
-            let outcome = leaf_page.abort_write(key, stamp);
+        // One latch for all writes to the key: they lie in the same leaf, and
+        // no other transaction may change the key between two undo steps.
+        let leaf_guard = self.traversal_write_olc_registered(key);
+        let leaf_page = leaf_guard.deref_mut().as_leaf_page();
+        let remaining = count - leaf_page.abort_writes(key, stamp, count);
 
-            if outcome == AbortOutcome::NotFound {
-                // Genuinely nothing anywhere -- matches today's terminal
-                // (already-fully-reverted, or count was already 0) case.
-                #[cfg(debug_assertions)]
-                if remaining > 1 {
-                    ABORT_TERMINAL_WITH_REMAINING
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    eprintln!(
-                        "[abort-diag] terminal NotFound with remaining={remaining} key={key} stamp={stamp}"
-                    );
-                }
-                break;
-            }
-
-            remaining -= 1;
+        #[cfg(debug_assertions)]
+        if remaining > 1 {
+            ABORT_TERMINAL_WITH_REMAINING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "[abort-diag] terminal NotFound with remaining={remaining} key={key} stamp={stamp}"
+            );
         }
+        #[cfg(not(debug_assertions))]
+        let _ = remaining;
     }
 }

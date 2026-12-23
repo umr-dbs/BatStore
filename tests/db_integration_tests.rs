@@ -637,3 +637,87 @@ fn catalog_file_records_tables_in_creation_order_and_survives_recovery() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&meta_path);
 }
+
+/// The delete and the update of T meet deleted keys and change nothing. If
+/// they were logged, recovery would apply them to the rows that another
+/// transaction inserts before T commits.
+#[test]
+fn writes_that_changed_no_row_are_not_replayed() {
+    let path = std::env::temp_dir().join(format!(
+        "batstore_db_no_effect_recovery_test_{}.log",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}.meta", path.display()));
+
+    let db = new_db_with_wal(&path);
+    let t = db.create_table("t").table_id().unwrap();
+    let mut setup = DbTransaction::begin(&db);
+    for key in [1, 2] {
+        assert!(matches!(
+            setup.insert(t, key, key * 10),
+            CRUDOperationResult::Inserted(_)
+        ));
+    }
+    setup.commit();
+    let mut setup = DbTransaction::begin(&db);
+    for key in [1, 2] {
+        assert!(matches!(
+            setup.delete(t, key),
+            CRUDOperationResult::Deleted(_)
+        ));
+    }
+    setup.commit();
+
+    let mut tx = DbTransaction::begin(&db);
+    assert!(matches!(
+        tx.delete(t, 1),
+        CRUDOperationResult::ZeroAffected(_)
+    ));
+    assert!(matches!(
+        tx.update(t, 2, 22),
+        CRUDOperationResult::ZeroAffected(_)
+    ));
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            let mut other = DbTransaction::begin(&db);
+            for key in [1, 2] {
+                assert!(matches!(
+                    other.insert(t, key, key * 10 + 1),
+                    CRUDOperationResult::Inserted(_)
+                ));
+            }
+            other.commit();
+        });
+        other.join().unwrap();
+    });
+    assert!(matches!(
+        tx.insert(t, 3, 31),
+        CRUDOperationResult::Inserted(_)
+    ));
+    tx.commit();
+    drop(db);
+
+    let recovered = TestDb::open_recovered(
+        RootIndexType::default(),
+        inc,
+        dec,
+        u64::MIN,
+        u64::MAX,
+        &path,
+        Duration::from_millis(2),
+    )
+    .unwrap();
+    let mut check = DbTransaction::begin(&recovered);
+    for key in [1, 2, 3] {
+        assert!(
+            matches!(check.point(t, key), CRUDOperationResult::MatchedRecords(r)
+            if r.len() == 1 && r[0].payload == key * 10 + 1),
+            "key {key} must keep its committed row after recovery"
+        );
+    }
+    check.commit();
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}.meta", path.display()));
+}

@@ -2,8 +2,10 @@ use crate::bat_crud_model::crud_operation::CRUDOperation;
 use crate::bat_record_model::tx_stamp::{TxStamp, WorkerId};
 use crate::bat_record_model::version_info::{AtomicVersion, Version};
 use crate::bat_sync::clock::GlobalClock;
+use crate::bat_wal::commit_marks::CommitMarks;
 use crate::bat_wal::record::{self, WalEntry, WalRecord};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
+use crossbeam_utils::CachePadded;
 use std::cmp::Ord;
 use std::fmt::Display;
 use std::fs::{File, OpenOptions};
@@ -15,17 +17,11 @@ use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use triomphe::Arc;
 
-/// How long the fsync thread waits, between short polls, for every writer
-/// that had already reserved a byte range (via `tail.fetch_add`) at the
-/// start of the current cycle to finish its `pwrite` before giving up on
-/// this cycle. Not a correctness knob — a writer that blows past this just
-/// gets its durability credit deferred to the next cycle (see
-/// `quiesce_and_publish`'s doc) — only a latency/throughput one.
-const QUIESCE_POLL: Duration = Duration::from_micros(20);
-const QUIESCE_MAX_WAIT: Duration = Duration::from_millis(5);
+/// How often `wait_flushed` looks for the next fsync.
+const FLUSH_POLL: Duration = Duration::from_micros(20);
 
 /// Alternative to [`WalWriter`](crate::bat_wal::writer::WalWriter) that
 /// replaces its channel + single background-thread append path with the
@@ -72,48 +68,42 @@ const QUIESCE_MAX_WAIT: Duration = Duration::from_millis(5);
 /// blocker.
 ///
 /// # Durability watermark under concurrent completion
-/// Because writers can *complete* out of order (thread B's `pwrite` can
-/// finish before thread A's, even though A reserved the earlier offset),
-/// `hardened_version` can't just be "the last thing this shard's one
-/// writer thread flushed", the way `WalWriter`'s is. Instead:
-/// - Every writer bumps `completed` (bytes) by its record's length *after*
-///   its `pwrite` returns, so `completed == tail` means every reserved byte
-///   range has actually been written — the file's `[0, tail)` prefix is
-///   provably hole-free at that instant.
-/// - The background fsync thread snapshots `tail` at the start of each
-///   cycle, waits (bounded by `QUIESCE_MAX_WAIT`) for `completed` to catch
-///   up to that snapshot, and only then calls `sync_data` and publishes
-///   `hardened` — so `hardened_version()` never claims durability for a
-///   range that could still contain a hole.
+/// Writers can *complete* out of order (thread B's `pwrite` can finish
+/// before thread A's, even though A reserved the earlier offset), so
+/// neither an offset nor a timestamp shared by all writers tells what is
+/// durable. `marks` therefore follows the commit markers of each worker:
+/// - `submitted` is set before the marker is written, or before it enters a
+///   `LocalBatch` of `LockFreeWalBackend`.
+/// - `written` is set *after* the `pwrite` with the marker has returned. A
+///   worker's earlier records are then in the file as well.
+/// - The background fsync thread notes `written` for all workers, calls
+///   `sync_data`, and confirms exactly what it had noted.
+///
+/// A worker that stalls between its reservation and its `pwrite` thus holds
+/// back the watermark for its own marker, and `hardened_version()` never
+/// claims a hole. The other workers need not wait for it, because recovery
+/// skips the hole.
 pub struct LockFreeWalWriter<Key, Payload> {
     file: Arc<File>,
     /// Next byte offset to hand out. Every `enqueue` claims `[old, old+len)`
     /// via `fetch_add` and writes exactly there — disjoint by construction,
     /// so no two calls ever contend for the same bytes.
-    tail: Arc<AtomicU64>,
-    /// Bytes whose `pwrite` has returned, summed the same way as `tail`.
-    /// `completed == tail` is this writer's quiescence condition — see the
-    /// struct doc's "Durability watermark" section.
-    completed: Arc<AtomicU64>,
-    /// Highest *Commit* `ts_start` any completed `pwrite` has applied so
-    /// far — an upper bound the fsync thread reads only once it has
-    /// confirmed quiescence, so what it reads is guaranteed to correspond
-    /// to bytes already inside `[0, tail)` at that point. `0` = no commit
-    /// applied yet (matches `WalWriter::hardened`'s "used, nothing
-    /// confirmed" sentinel — real `ts_start`s are always `>= 1`).
-    applied_commit_max: Arc<AtomicVersion>,
-    /// Externally visible durability watermark — same three-state contract
-    /// as `WalWriter::hardened` (see that field's doc), but here only ever
-    /// touched by the fsync thread, after quiescence.
-    hardened: Arc<AtomicVersion>,
-    /// Same idea as `applied_commit_max`/`hardened`, but tracking *every*
-    /// enqueued record (`Write` or `Commit`) rather than only `Commit`s —
-    /// `wait_flushed` needs this, not `hardened`: `WalWriter::wait_flushed`
+    /// Padded: every flush changes it, and every commit reads `marks`.
+    tail: CachePadded<AtomicU64>,
+    /// `tail` right after `open`: as long as both are equal, nothing was
+    /// written.
+    start_tail: u64,
+    /// Which commit markers are durable — see the struct doc's "Durability
+    /// watermark" section.
+    marks: Arc<CommitMarks>,
+    /// Largest `ts_start` of *any* record (`Write` or `Commit`), written and
+    /// synced — `wait_flushed` needs this, not `marks`: `WalWriter::wait_flushed`
     /// unblocks once its record's containing batch is fsynced, full stop,
     /// regardless of whether that record was a bare `Write` (most callers —
     /// see this module's own tests, which never log a `Commit` at all).
-    /// Gating `wait_flushed` on `hardened` instead would hang forever
-    /// waiting for a `Commit` that may never come.
+    /// Gating `wait_flushed` on `marks` instead would hang forever
+    /// waiting for a `Commit` that may never come. A maximum over all
+    /// threads, so it is reliable only while a single thread writes.
     applied_any_max: Arc<AtomicVersion>,
     flushed_any: Arc<AtomicVersion>,
     /// Closing this (via `Drop`) is what wakes the fsync thread out of its
@@ -132,10 +122,7 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone> LockFreeWalWriter<Key, Pa
         let start_tail = file.metadata()?.len();
 
         let file = Arc::new(file);
-        let tail = Arc::new(AtomicU64::new(start_tail));
-        let completed = Arc::new(AtomicU64::new(start_tail));
-        let applied_commit_max = Arc::new(AtomicVersion::new(0));
-        let hardened = Arc::new(AtomicVersion::new(Version::MAX));
+        let marks = Arc::new(CommitMarks::new());
         let applied_any_max = Arc::new(AtomicVersion::new(0));
         let flushed_any = Arc::new(AtomicVersion::new(0));
 
@@ -143,10 +130,7 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone> LockFreeWalWriter<Key, Pa
 
         let thread = {
             let file = file.clone();
-            let tail = tail.clone();
-            let completed = completed.clone();
-            let applied_commit_max = applied_commit_max.clone();
-            let hardened = hardened.clone();
+            let marks = marks.clone();
             let applied_any_max = applied_any_max.clone();
             let flushed_any = flushed_any.clone();
             thread::spawn(move || {
@@ -154,10 +138,7 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone> LockFreeWalWriter<Key, Pa
                     file,
                     stop_rx,
                     flush_interval,
-                    tail,
-                    completed,
-                    applied_commit_max,
-                    hardened,
+                    marks,
                     applied_any_max,
                     flushed_any,
                 )
@@ -166,10 +147,9 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone> LockFreeWalWriter<Key, Pa
 
         Ok(Self {
             file,
-            tail,
-            completed,
-            applied_commit_max,
-            hardened,
+            tail: CachePadded::new(AtomicU64::new(start_tail)),
+            start_tail,
+            marks,
             applied_any_max,
             flushed_any,
             _stop: Some(stop_tx),
@@ -182,10 +162,7 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone> LockFreeWalWriter<Key, Pa
         file: Arc<File>,
         stop: Receiver<()>,
         flush_interval: Duration,
-        tail: Arc<AtomicU64>,
-        completed: Arc<AtomicU64>,
-        applied_commit_max: Arc<AtomicVersion>,
-        hardened: Arc<AtomicVersion>,
+        marks: Arc<CommitMarks>,
         applied_any_max: Arc<AtomicVersion>,
         flushed_any: Arc<AtomicVersion>,
     ) {
@@ -193,58 +170,27 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone> LockFreeWalWriter<Key, Pa
             match stop.recv_timeout(flush_interval) {
                 Ok(()) => unreachable!("stop channel only ever closes, never sends"),
                 Err(RecvTimeoutError::Timeout) => {}
-                // Owning writer dropped: one last quiesce-and-publish so
+                // Owning writer dropped: one last sync-and-publish so
                 // nothing enqueued just before shutdown is left unflushed,
                 // then exit.
                 Err(RecvTimeoutError::Disconnected) => {
-                    Self::quiesce_and_publish(
-                        &file,
-                        &tail,
-                        &completed,
-                        &applied_commit_max,
-                        &hardened,
-                        &applied_any_max,
-                        &flushed_any,
-                    );
+                    Self::sync_and_publish(&file, &marks, &applied_any_max, &flushed_any);
                     return;
                 }
             }
 
-            Self::quiesce_and_publish(
-                &file,
-                &tail,
-                &completed,
-                &applied_commit_max,
-                &hardened,
-                &applied_any_max,
-                &flushed_any,
-            );
+            Self::sync_and_publish(&file, &marks, &applied_any_max, &flushed_any);
         }
     }
 
-    fn quiesce_and_publish(
+    fn sync_and_publish(
         file: &File,
-        tail: &AtomicU64,
-        completed: &AtomicU64,
-        applied_commit_max: &AtomicVersion,
-        hardened: &AtomicVersion,
+        marks: &CommitMarks,
         applied_any_max: &AtomicVersion,
         flushed_any: &AtomicVersion,
     ) {
-        let target = tail.load(Acquire);
-        if completed.load(Acquire) < target {
-            let deadline = Instant::now() + QUIESCE_MAX_WAIT;
-            while completed.load(Acquire) < target && Instant::now() < deadline {
-                thread::sleep(QUIESCE_POLL);
-            }
-            if completed.load(Acquire) < target {
-                // Still not quiescent - don't fsync/publish past a range
-                // that may still contain a hole. Try again next cycle.
-                return;
-            }
-        }
-
-        let commit_max = applied_commit_max.load(Acquire);
+        // Read before the sync: it covers only what was written before it.
+        let written = marks.written_unconfirmed();
         let any_max = applied_any_max.load(Acquire);
 
         // Same "retry indefinitely" policy as `WalWriter::flush_loop` — a
@@ -254,8 +200,8 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone> LockFreeWalWriter<Key, Pa
             thread::sleep(Duration::from_millis(50));
         }
 
-        if commit_max != 0 {
-            hardened.store(commit_max, Relaxed);
+        for marker in written {
+            marks.confirm(marker);
         }
         if any_max != 0 {
             flushed_any.store(any_max, Relaxed);
@@ -264,12 +210,25 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone> LockFreeWalWriter<Key, Pa
 
     pub fn wait_flushed(&self, ts: Version) {
         while self.flushed_any.load(Relaxed) < ts {
-            thread::sleep(QUIESCE_POLL);
+            thread::sleep(FLUSH_POLL);
         }
     }
 
+    /// Every commit marker handed to this writer so far whose transaction
+    /// started at or before this version is durable. `Version::MAX` before
+    /// the first record, `0` while no marker is durable.
     pub fn hardened_version(&self) -> Version {
-        self.hardened.load(Relaxed)
+        match self.marks.durable() {
+            (Some(bound), _) => bound,
+            (None, 0) if self.tail.load(Relaxed) == self.start_tail => Version::MAX,
+            (None, newest) => newest,
+        }
+    }
+
+    /// Announces a commit marker that is still in a `LocalBatch`, so that
+    /// `hardened_version` waits for it.
+    pub(crate) fn submit_commit(&self, stamp: TxStamp) {
+        self.marks.submit(stamp);
     }
 }
 
@@ -302,7 +261,7 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone + record::WalPayload>
         let mut framed = Vec::with_capacity(record::entry_size_hint(&entry));
         record::encode_entry_framed(&entry, &mut framed);
 
-        self.enqueue(stamp.ts_start(), false, &framed);
+        self.enqueue_bytes(stamp.ts_start(), None, &framed);
     }
 
     /// Lock-free counterpart to `WalWriter::log_commit`.
@@ -311,7 +270,7 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone + record::WalPayload>
         let mut framed = Vec::with_capacity(record::entry_size_hint::<Key, Payload>(&entry));
         record::encode_entry_framed::<Key, Payload>(&entry, &mut framed);
 
-        self.enqueue(stamp.ts_start(), true, &framed);
+        self.enqueue_bytes(stamp.ts_start(), Some(stamp), &framed);
     }
 
     /// Lock-free counterpart to `WalWriter::start_commit_logged_for_table`.
@@ -343,7 +302,7 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone + record::WalPayload>
         let mut framed = Vec::with_capacity(record::entry_size_hint(&entry) + 4);
         record::encode_entry_for_table_framed(table_id, &entry, &mut framed);
 
-        self.enqueue(stamp.ts_start(), false, &framed);
+        self.enqueue_bytes(stamp.ts_start(), None, &framed);
     }
 
     /// Lock-free counterpart to `WalWriter::log_commit_for_table`.
@@ -356,25 +315,14 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone + record::WalPayload>
             &mut framed,
         );
 
-        self.enqueue(stamp.ts_start(), true, &framed);
+        self.enqueue_bytes(stamp.ts_start(), Some(stamp), &framed);
     }
 
-    /// Single-record convenience over `enqueue_bytes` — see that method's
-    /// doc for the actual hot path.
-    fn enqueue(&self, ts_start: Version, is_commit: bool, framed: &[u8]) {
-        let commit_ts = if is_commit { Some(ts_start) } else { None };
-        self.enqueue_bytes(ts_start, commit_ts, framed);
-    }
-
-    fn enqueue_bytes(
-        &self,
-        max_ts_start: Version,
-        max_commit_ts_start: Option<Version>,
-        bytes: &[u8],
-    ) {
-        let _ = self
-            .hardened
-            .compare_exchange(Version::MAX, 0, Relaxed, Relaxed);
+    /// `newest_commit` is the newest commit marker in `bytes`.
+    fn enqueue_bytes(&self, max_ts_start: Version, newest_commit: Option<TxStamp>, bytes: &[u8]) {
+        if let Some(marker) = newest_commit {
+            self.marks.submit(marker);
+        }
 
         let len = bytes.len() as u64;
         let offset = self.tail.fetch_add(len, Relaxed);
@@ -395,25 +343,22 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone + record::WalPayload>
             }
         }
 
-        // Must happen *before* the `completed` bump below — see
-        // `quiesce_and_publish`'s doc for the release-sequence argument
-        // this ordering relies on.
-        if let Some(commit_ts) = max_commit_ts_start {
-            self.applied_commit_max.fetch_max(commit_ts, Release);
+        // Only now, after the last `pwrite` has returned.
+        if let Some(marker) = newest_commit {
+            self.marks.note_written(marker);
         }
         self.applied_any_max.fetch_max(max_ts_start, Release);
-        self.completed.fetch_add(len, Release);
     }
 
     pub fn flush_batch(&self, batch: &mut LocalBatch<Key, Payload>) {
         if batch.bytes.is_empty() {
             return;
         }
-        self.enqueue_bytes(batch.max_ts_start, batch.max_commit_ts_start, &batch.bytes);
+        self.enqueue_bytes(batch.max_ts_start, batch.newest_commit, &batch.bytes);
         batch.bytes.clear();
         batch.records = 0;
         batch.max_ts_start = 0;
-        batch.max_commit_ts_start = None;
+        batch.newest_commit = None;
     }
 }
 
@@ -447,7 +392,8 @@ pub struct LocalBatch<Key, Payload> {
     bytes: Vec<u8>,
     records: usize,
     max_ts_start: Version,
-    max_commit_ts_start: Option<Version>,
+    /// The newest commit marker. All records of a batch are of one worker.
+    newest_commit: Option<TxStamp>,
     _marker: PhantomData<fn(Key, Payload)>,
 }
 
@@ -457,7 +403,7 @@ impl<Key, Payload> Default for LocalBatch<Key, Payload> {
             bytes: Vec::new(),
             records: 0,
             max_ts_start: 0,
-            max_commit_ts_start: None,
+            newest_commit: None,
             _marker: PhantomData,
         }
     }
@@ -499,10 +445,7 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone + record::WalPayload>
             &mut self.bytes,
         );
         self.max_ts_start = self.max_ts_start.max(stamp.ts_start());
-        self.max_commit_ts_start = Some(
-            self.max_commit_ts_start
-                .map_or(stamp.ts_start(), |m| m.max(stamp.ts_start())),
-        );
+        self.newest_commit = Some(stamp);
         self.records += 1;
     }
 
@@ -532,10 +475,7 @@ impl<Key: Ord + Copy + Hash + Display, Payload: Clone + record::WalPayload>
             &mut self.bytes,
         );
         self.max_ts_start = self.max_ts_start.max(stamp.ts_start());
-        self.max_commit_ts_start = Some(
-            self.max_commit_ts_start
-                .map_or(stamp.ts_start(), |m| m.max(stamp.ts_start())),
-        );
+        self.newest_commit = Some(stamp);
         self.records += 1;
     }
 }
